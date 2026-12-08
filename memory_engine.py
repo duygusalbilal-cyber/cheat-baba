@@ -1,8 +1,7 @@
 ﻿import ctypes
 from ctypes import wintypes
-from dataclasses import dataclass
 import struct
-from typing import Callable, Optional
+import threading
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
@@ -14,70 +13,135 @@ PROCESS_QUERY_INFORMATION = 0x0400
 MEM_COMMIT = 0x1000
 PAGE_NOACCESS = 0x01
 PAGE_GUARD = 0x100
+PAGE_READWRITE = 0x04
+PAGE_EXECUTE_READWRITE = 0x40
 
 SIZE_T = ctypes.c_size_t
+DWORD = wintypes.DWORD
+BOOL = wintypes.BOOL
+HANDLE = wintypes.HANDLE
+LPCVOID = wintypes.LPCVOID
+LPVOID = wintypes.LPVOID
 
 
 class MEMORY_BASIC_INFORMATION(ctypes.Structure):
     _fields_ = [
-        ("BaseAddress", ctypes.c_void_p),
-        ("AllocationBase", ctypes.c_void_p),
-        ("AllocationProtect", wintypes.DWORD),
-        ("RegionSize", SIZE_T),
-        ("State", wintypes.DWORD),
-        ("Protect", wintypes.DWORD),
-        ("Type", wintypes.DWORD),
+        ("BaseAddress", ctypes.c_ulonglong),
+        ("AllocationBase", ctypes.c_ulonglong),
+        ("AllocationProtect", DWORD),
+        ("RegionSize", ctypes.c_ulonglong),
+        ("State", DWORD),
+        ("Protect", DWORD),
+        ("Type", DWORD),
     ]
 
 
-kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.OpenProcess.argtypes = [DWORD, BOOL, DWORD]
+kernel32.OpenProcess.restype = HANDLE
 
-kernel32.ReadProcessMemory.argtypes = [
-    wintypes.HANDLE,
-    ctypes.c_void_p,
-    ctypes.c_void_p,
-    SIZE_T,
-    ctypes.POINTER(SIZE_T),
-]
-kernel32.ReadProcessMemory.restype = wintypes.BOOL
-
-kernel32.WriteProcessMemory.argtypes = [
-    wintypes.HANDLE,
-    ctypes.c_void_p,
-    ctypes.c_void_p,
-    SIZE_T,
-    ctypes.POINTER(SIZE_T),
-]
-kernel32.WriteProcessMemory.restype = wintypes.BOOL
+kernel32.CloseHandle.argtypes = [HANDLE]
+kernel32.CloseHandle.restype = BOOL
 
 kernel32.VirtualQueryEx.argtypes = [
-    wintypes.HANDLE,
-    ctypes.c_void_p,
+    HANDLE,
+    LPCVOID,
     ctypes.POINTER(MEMORY_BASIC_INFORMATION),
     SIZE_T,
 ]
 kernel32.VirtualQueryEx.restype = SIZE_T
 
-kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-kernel32.CloseHandle.restype = wintypes.BOOL
+kernel32.VirtualProtectEx.argtypes = [
+    HANDLE,
+    LPVOID,
+    SIZE_T,
+    DWORD,
+    ctypes.POINTER(DWORD),
+]
+kernel32.VirtualProtectEx.restype = BOOL
+
+kernel32.ReadProcessMemory.argtypes = [
+    HANDLE,
+    LPCVOID,
+    LPVOID,
+    SIZE_T,
+    ctypes.POINTER(SIZE_T),
+]
+kernel32.ReadProcessMemory.restype = BOOL
+
+kernel32.WriteProcessMemory.argtypes = [
+    HANDLE,
+    LPVOID,
+    LPCVOID,
+    SIZE_T,
+    ctypes.POINTER(SIZE_T),
+]
+kernel32.WriteProcessMemory.restype = BOOL
 
 
-@dataclass
-class ScanEntry:
-    address: int
-    value: object
-    val_type: str = "int32"
+TYPE_SIZES = {
+    "int32": 4,
+    "int64": 8,
+    "float": 4,
+    "double": 8,
+}
 
 
-class CheatEngineCore:
+def pack_value(val_type: str, raw_text: str) -> bytes:
+    t = val_type.lower().strip()
+    s = raw_text.strip()
+    if t == "int32":
+        return struct.pack("<i", int(s, 0))
+    if t == "int64":
+        return struct.pack("<q", int(s, 0))
+    if t == "float":
+        return struct.pack("<f", float(s.replace(",", ".")))
+    if t == "double":
+        return struct.pack("<d", float(s.replace(",", ".")))
+    if t == "ascii":
+        return raw_text.encode("ascii", errors="ignore")
+    if t == "utf16":
+        return raw_text.encode("utf-16-le", errors="ignore")
+    raise ValueError(f"Desteklenmeyen tip: {val_type}")
+
+
+def unpack_value(val_type: str, data: bytes):
+    t = val_type.lower().strip()
+    if t == "int32" and len(data) >= 4:
+        return struct.unpack("<i", data[:4])[0]
+    if t == "int64" and len(data) >= 8:
+        return struct.unpack("<q", data[:8])[0]
+    if t == "float" and len(data) >= 4:
+        return round(struct.unpack("<f", data[:4])[0], 4)
+    if t == "double" and len(data) >= 8:
+        return round(struct.unpack("<d", data[:8])[0], 4)
+    if t == "ascii":
+        return data.decode("ascii", errors="replace").split("\x00", 1)[0]
+    if t == "utf16":
+        return data.decode("utf-16-le", errors="replace").split("\x00", 1)[0]
+    return None
+
+
+def parse_range(raw_text: str, val_type: str):
+    if ".." not in raw_text:
+        return None
+    left, right = raw_text.split("..", 1)
+    t = val_type.lower().strip()
+    if t in ("int32", "int64"):
+        return int(left.strip(), 0), int(right.strip(), 0)
+    if t in ("float", "double"):
+        return float(left.strip().replace(",", ".")), float(right.strip().replace(",", "."))
+    return None
+
+
+class MemoryEngine:
     def __init__(self):
-        self.handle: Optional[int] = None
-        self.pid: Optional[int] = None
-        self.process_name: str = ""
-        self.entries: list[ScanEntry] = []
+        self.pid = None
+        self.handle = None
+        self.results = []
+        self._stop_event = threading.Event()
+        self.max_results = 5000
 
-    def attach(self, pid: int, name: str = "") -> tuple[bool, str]:
+    def attach(self, pid: int):
         self.detach()
         access = (
             PROCESS_VM_READ
@@ -88,220 +152,226 @@ class CheatEngineCore:
         h = kernel32.OpenProcess(access, False, int(pid))
         if not h:
             err = ctypes.get_last_error()
-            return False, f"Surec acilamadi (Hata kodu: {err}). Yonetici olarak calistirin."
-        self.handle = h
+            return False, f"OpenProcess basarisiz (WinError {err}). Yonetici olarak calistirin."
         self.pid = int(pid)
-        self.process_name = name
-        self.entries.clear()
-        return True, f"Baglanildi: {name or 'PID'} ({self.pid})"
+        self.handle = h
+        return True, f"Baglanildi (PID: {self.pid})"
 
-    def detach(self) -> None:
+    def detach(self):
         if self.handle:
             kernel32.CloseHandle(self.handle)
             self.handle = None
         self.pid = None
-        self.process_name = ""
-        self.entries.clear()
 
-    def _read_bytes(self, addr: int, size: int) -> Optional[bytes]:
-        if not self.handle:
+    def stop(self):
+        self._stop_event.set()
+
+    def read_bytes(self, address: int, size: int):
+        if not self.handle or size <= 0:
             return None
         buf = ctypes.create_string_buffer(size)
-        bytes_read = SIZE_T(0)
+        read_len = SIZE_T(0)
         ok = kernel32.ReadProcessMemory(
-            self.handle,
-            ctypes.c_void_p(addr),
-            buf,
-            size,
-            ctypes.byref(bytes_read),
+            self.handle, LPCVOID(address), buf, size, ctypes.byref(read_len)
         )
-        if not ok or bytes_read.value == 0:
+        if not ok or read_len.value == 0:
             return None
-        return buf.raw[: bytes_read.value]
+        return buf.raw[: read_len.value]
 
-    def _write_bytes(self, addr: int, data: bytes) -> bool:
+    def write_bytes_safe(self, address: int, data: bytes):
         if not self.handle:
-            return False
-        buf = ctypes.create_string_buffer(data, len(data))
+            return False, "Herhangi bir surece bagli degil."
+        if not data:
+            return False, "Yazilacak veri bos."
+
+        size = len(data)
+        old_protect = DWORD(0)
+        protected = kernel32.VirtualProtectEx(
+            self.handle,
+            LPVOID(address),
+            size,
+            PAGE_EXECUTE_READWRITE,
+            ctypes.byref(old_protect),
+        )
+        protect_err = ctypes.get_last_error() if not protected else 0
+
         written = SIZE_T(0)
         ok = kernel32.WriteProcessMemory(
             self.handle,
-            ctypes.c_void_p(addr),
-            buf,
-            len(data),
+            LPVOID(address),
+            LPCVOID(data),
+            size,
             ctypes.byref(written),
         )
-        return bool(ok and written.value == len(data))
+        write_err = ctypes.get_last_error() if not ok else 0
 
-    @staticmethod
-    def _width_for_type(val_type: str) -> int:
-        t = val_type.lower()
-        if t in ("int64", "double"):
-            return 8
-        return 4
+        if protected:
+            restore_old = DWORD(0)
+            kernel32.VirtualProtectEx(
+                self.handle,
+                LPVOID(address),
+                size,
+                old_protect.value,
+                ctypes.byref(restore_old),
+            )
 
-    @staticmethod
-    def _pack_value(val_type: str, raw_str: str) -> bytes:
-        t = val_type.lower()
-        if t == "int64":
-            return int(raw_str).to_bytes(8, "little", signed=True)
-        if t == "float":
-            return struct.pack("<f", float(raw_str.replace(",", ".")))
-        if t == "double":
-            return struct.pack("<d", float(raw_str.replace(",", ".")))
-        return int(raw_str).to_bytes(4, "little", signed=True)
+        if ok and written.value == size:
+            return True, f"0x{address:X} adresine {written.value} bayt yazildi."
 
-    @staticmethod
-    def _unpack_value(val_type: str, chunk: bytes):
-        t = val_type.lower()
-        if t == "int64":
-            return int.from_bytes(chunk[:8], "little", signed=True)
-        if t == "float":
-            return round(struct.unpack("<f", chunk[:4])[0], 4)
-        if t == "double":
-            return round(struct.unpack("<d", chunk[:8])[0], 4)
-        return int.from_bytes(chunk[:4], "little", signed=True)
+        reason = []
+        if not protected:
+            reason.append(f"VirtualProtectEx WinError {protect_err}")
+        if not ok or written.value != size:
+            reason.append(f"WriteProcessMemory WinError {write_err} ({written.value}/{size})")
+        return False, " / ".join(reason)
 
-    @staticmethod
-    def _parse_range(raw_value: str, val_type: str) -> Optional[tuple[float, float]]:
-        if ".." not in raw_value:
-            return None
-        left, right = raw_value.split("..", 1)
-        lo = float(left.strip().replace(",", "."))
-        hi = float(right.strip().replace(",", "."))
-        if lo > hi:
-            lo, hi = hi, lo
-        return lo, hi
+    def write_value(self, address: int, val_type: str, raw_value: str):
+        try:
+            payload = pack_value(val_type, raw_value)
+        except Exception as exc:
+            return False, f"Gecersiz deger/tip: {exc}"
+        return self.write_bytes_safe(address, payload)
 
-    def first_scan(
-        self,
-        raw_value: str,
-        val_type: str = "int32",
-        step: int = 1,
-        progress_cb: Optional[Callable[[float, str], None]] = None,
-        stop_cb: Optional[Callable[[], bool]] = None,
-    ) -> list[ScanEntry]:
-        if not self.handle:
-            raise RuntimeError("Once bir surece baglanin.")
-
-        norm_type = val_type.lower()
-        width = self._width_for_type(norm_type)
-        stride = max(1, int(step))
-        rng = self._parse_range(raw_value, norm_type)
-        target_bytes = None if rng else self._pack_value(norm_type, raw_value)
-
-        found: list[ScanEntry] = []
+    def _iter_readable_regions(self):
         addr = 0
         mbi = MEMORY_BASIC_INFORMATION()
-        mbi_size = ctypes.sizeof(MEMORY_BASIC_INFORMATION)
         max_addr = 0x7FFFFFFFFFFF
-
-        while addr < max_addr:
-            if stop_cb and stop_cb():
-                break
-
-            ret = kernel32.VirtualQueryEx(
-                self.handle,
-                ctypes.c_void_p(addr),
-                ctypes.byref(mbi),
-                mbi_size,
+        while addr < max_addr and not self._stop_event.is_set():
+            res = kernel32.VirtualQueryEx(
+                self.handle, LPCVOID(addr), ctypes.byref(mbi), ctypes.sizeof(mbi)
             )
-            if not ret:
+            if res == 0:
                 break
-
-            base = mbi.BaseAddress or 0
-            region_size = int(mbi.RegionSize or 0)
+            region_size = int(mbi.RegionSize)
             if region_size <= 0:
                 break
-
-            readable = (
-                mbi.State == MEM_COMMIT
-                and (mbi.Protect & PAGE_NOACCESS) == 0
-                and (mbi.Protect & PAGE_GUARD) == 0
-                and region_size < 256 * 1024 * 1024
-            )
-
-            if readable:
-                raw = self._read_bytes(base, region_size)
-                if raw and len(raw) >= width:
-                    limit = len(raw) - width
-                    for i in range(0, limit + 1, stride):
-                        chunk = raw[i : i + width]
-                        if rng is not None:
-                            val = self._unpack_value(norm_type, chunk)
-                            if rng[0] <= float(val) <= rng[1]:
-                                found.append(ScanEntry(address=base + i, value=val, val_type=norm_type))
-                        elif chunk == target_bytes:
-                            val = self._unpack_value(norm_type, chunk)
-                            found.append(ScanEntry(address=base + i, value=val, val_type=norm_type))
-
-            if progress_cb:
-                pct = min(0.98, base / max_addr)
-                progress_cb(pct, f"Taraniyor: 0x{base:X} | Bulunan: {len(found)}")
-
-            next_addr = base + region_size
+            is_committed = mbi.State == MEM_COMMIT
+            is_guarded = bool(mbi.Protect & PAGE_GUARD) or bool(mbi.Protect & PAGE_NOACCESS)
+            if is_committed and not is_guarded:
+                yield int(mbi.BaseAddress), region_size
+            next_addr = int(mbi.BaseAddress) + region_size
             if next_addr <= addr:
                 break
             addr = next_addr
 
-        self.entries = found
-        if progress_cb:
-            progress_cb(1.0, f"First Scan tamamlandi: {len(self.entries)} adres")
-        return self.entries
-
-    def next_scan(
-        self,
-        raw_value: str,
-        progress_cb: Optional[Callable[[float, str], None]] = None,
-    ) -> list[ScanEntry]:
+    def first_scan(self, raw_value: str, val_type: str = "int32", step: int = 4, on_progress=None):
+        self._stop_event.clear()
+        self.results = []
         if not self.handle:
-            raise RuntimeError("Once bir surece baglanin.")
+            return self.results
 
-        filtered: list[ScanEntry] = []
-        total = max(1, len(self.entries))
+        t = val_type.lower().strip()
+        step = max(1, int(step))
+        rng = parse_range(raw_value, t)
+        target_bytes = None if rng else pack_value(t, raw_value)
 
-        for idx, item in enumerate(self.entries, start=1):
-            width = self._width_for_type(item.val_type)
-            raw = self._read_bytes(item.address, width)
-            if raw and len(raw) == width:
-                cur = self._unpack_value(item.val_type, raw)
-                if item.val_type in ("float", "double"):
-                    match = abs(float(cur) - float(raw_value.replace(",", "."))) < 0.05
+        if t in ("ascii", "utf16"):
+            elem_size = len(target_bytes)
+            scan_step = 1 if t == "ascii" else 2
+        else:
+            elem_size = TYPE_SIZES[t]
+            scan_step = step
+
+        matches = []
+        chunk_size = 2 * 1024 * 1024
+
+        for base_addr, region_size in self._iter_readable_regions():
+            if self._stop_event.is_set():
+                break
+            if on_progress:
+                on_progress(base_addr)
+
+            offset = 0
+            while offset < region_size and not self._stop_event.is_set():
+                to_read = min(chunk_size, region_size - offset)
+                data = self.read_bytes(base_addr + offset, to_read)
+                if data and len(data) >= elem_size:
+                    limit = len(data) - elem_size + 1
+                    if rng is not None:
+                        low, high = rng
+                        for i in range(0, limit, scan_step):
+                            val = unpack_value(t, data[i : i + elem_size])
+                            if val is not None and low <= val <= high:
+                                matches.append({"address": base_addr + offset + i, "type": t, "value": val})
+                                if len(matches) >= self.max_results:
+                                    self.results = matches
+                                    return self.results
+                    else:
+                        if t in ("ascii", "utf16"):
+                            idx = data.find(target_bytes, 0)
+                            while idx != -1:
+                                if idx % scan_step == 0:
+                                    matches.append({"address": base_addr + offset + idx, "type": t, "value": raw_value})
+                                    if len(matches) >= self.max_results:
+                                        self.results = matches
+                                        return self.results
+                                idx = data.find(target_bytes, idx + 1)
+                        else:
+                            for i in range(0, limit, scan_step):
+                                if data[i : i + elem_size] == target_bytes:
+                                    val = unpack_value(t, data[i : i + elem_size])
+                                    matches.append({"address": base_addr + offset + i, "type": t, "value": val})
+                                    if len(matches) >= self.max_results:
+                                        self.results = matches
+                                        return self.results
+                offset += to_read
+
+        self.results = matches
+        return self.results
+
+    def next_scan(self, raw_value: str = "", mode: str = "exact"):
+        if not self.handle or not self.results:
+            self.results = []
+            return self.results
+
+        m = mode.lower().strip()
+        rng = parse_range(raw_value, self.results[0]["type"]) if (m == "exact" and raw_value) else None
+        filtered = []
+
+        for item in self.results:
+            addr = item["address"]
+            t = item["type"]
+            prev_val = item["value"]
+
+            if t in ("ascii", "utf16"):
+                read_len = max(len(raw_value) * (2 if t == "utf16" else 1) + 16, 32)
+            else:
+                read_len = TYPE_SIZES[t]
+
+            raw = self.read_bytes(addr, read_len)
+            if not raw:
+                continue
+            cur_val = unpack_value(t, raw)
+            if cur_val is None:
+                continue
+
+            if m == "changed":
+                if cur_val != prev_val:
+                    filtered.append({"address": addr, "type": t, "value": cur_val})
+            elif m == "unchanged":
+                if cur_val == prev_val:
+                    filtered.append({"address": addr, "type": t, "value": cur_val})
+            else:
+                if rng is not None:
+                    low, high = rng
+                    if isinstance(cur_val, (int, float)) and low <= cur_val <= high:
+                        filtered.append({"address": addr, "type": t, "value": cur_val})
                 else:
-                    match = int(cur) == int(raw_value)
-                if match:
-                    filtered.append(ScanEntry(address=item.address, value=cur, val_type=item.val_type))
-            if progress_cb and idx % 250 == 0:
-                progress_cb(idx / total, f"Filtreleniyor: {idx}/{total}")
+                    if str(cur_val) == raw_value.strip():
+                        filtered.append({"address": addr, "type": t, "value": cur_val})
 
-        self.entries = filtered
-        if progress_cb:
-            progress_cb(1.0, f"Next Scan tamamlandi: {len(self.entries)} adres")
-        return self.entries
+        self.results = filtered
+        return self.results
 
-    def refresh_values(self) -> list[ScanEntry]:
-        if not self.handle:
-            return []
-        for item in self.entries:
-            width = self._width_for_type(item.val_type)
-            raw = self._read_bytes(item.address, width)
-            if raw and len(raw) == width:
-                item.value = self._unpack_value(item.val_type, raw)
-        return self.entries
-
-    def write_value(self, address: int, raw_value: str, val_type: str = "int32") -> bool:
-        data = self._pack_value(val_type, raw_value)
-        return self._write_bytes(address, data)
-
-    def write_all_values(self, raw_value: str) -> int:
-        ok_count = 0
-        for item in self.entries:
-            if self.write_value(item.address, raw_value, item.val_type):
-                parsed = (
-                    round(float(raw_value.replace(",", ".")), 4)
-                    if item.val_type in ("float", "double")
-                    else int(raw_value)
-                )
-                item.value = parsed
-                ok_count += 1
-        return ok_count
+    def refresh_values(self):
+        if not self.handle or not self.results:
+            return self.results
+        for item in self.results:
+            t = item["type"]
+            read_len = 64 if t in ("ascii", "utf16") else TYPE_SIZES[t]
+            raw = self.read_bytes(item["address"], read_len)
+            if raw:
+                val = unpack_value(t, raw)
+                if val is not None:
+                    item["value"] = val
+        return self.results
