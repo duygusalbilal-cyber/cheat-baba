@@ -141,27 +141,54 @@ class CheatEngineCore:
         self._stop_event = threading.Event()
         self.max_results = 5000
 
-    def attach(self, pid: int):
+    @property
+    def is_attached(self) -> bool:
+        return bool(self.handle)
+
+    @property
+    def connected(self) -> bool:
+        return bool(self.handle)
+
+    def attach(self, pid: int, *_args, **_kwargs):
         self.detach()
+        try:
+            pid_int = int(pid)
+        except Exception as exc:
+            return False, f"Gecersiz PID ({pid}): {exc}"
+
+        ctypes.set_last_error(0)
         access = (
             PROCESS_VM_READ
             | PROCESS_VM_WRITE
             | PROCESS_VM_OPERATION
             | PROCESS_QUERY_INFORMATION
         )
-        h = kernel32.OpenProcess(access, False, int(pid))
+        h = kernel32.OpenProcess(access, False, pid_int)
         if not h:
             err = ctypes.get_last_error()
-            return False, f"OpenProcess basarisiz (WinError {err}). Yonetici olarak calistirin."
-        self.pid = int(pid)
+            return (
+                False,
+                f"PID {pid_int} icin OpenProcess basarisiz (WinError {err}). Uygulamayi Yonetici olarak calistirin.",
+            )
+
+        self.pid = pid_int
         self.handle = h
-        return True, f"Baglanildi (PID: {self.pid})"
+        return True, f"Baglanildi: PID {self.pid}"
+
+    def open_process(self, pid: int):
+        return self.attach(pid)
 
     def detach(self):
         if self.handle:
-            kernel32.CloseHandle(self.handle)
+            try:
+                kernel32.CloseHandle(self.handle)
+            except Exception:
+                pass
             self.handle = None
         self.pid = None
+
+    def disconnect(self):
+        self.detach()
 
     def stop(self):
         self._stop_event.set()
@@ -231,6 +258,9 @@ class CheatEngineCore:
         except Exception as exc:
             return False, f"Gecersiz deger/tip: {exc}"
         return self.write_bytes_safe(address, payload)
+
+    def write(self, address: int, val_type: str, raw_value: str):
+        return self.write_value(address, val_type, raw_value)
 
     def _iter_readable_regions(self):
         addr = 0
