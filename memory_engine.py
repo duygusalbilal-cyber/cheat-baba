@@ -152,7 +152,7 @@ class CheatEngineCore:
         self.entries: list[ScanEntry] = []
         self.last_error_msg: str = ""
         self._stop_event = threading.Event()
-        self.max_results = 5000
+        self.max_results = 50000
 
     @property
     def results(self) -> list[ScanEntry]:
@@ -484,3 +484,4 @@ class CheatEngineCore:
                 if val is not None:
                     item.value = val
         return self.entries
+
