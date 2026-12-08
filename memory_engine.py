@@ -284,7 +284,16 @@ class CheatEngineCore:
                 break
             addr = next_addr
 
-    def first_scan(self, raw_value: str, val_type: str = "int32", step: int = 4, on_progress=None):
+    def first_scan(
+        self,
+        raw_value: str,
+        val_type: str = "int32",
+        step: int = 4,
+        on_progress=None,
+        progress_cb=None,
+        **_kwargs,
+    ):
+        cb = progress_cb or on_progress
         self._stop_event.clear()
         self.results = []
         if not self.handle:
@@ -308,8 +317,16 @@ class CheatEngineCore:
         for base_addr, region_size in self._iter_readable_regions():
             if self._stop_event.is_set():
                 break
-            if on_progress:
-                on_progress(base_addr)
+            if cb:
+                try:
+                    cb(base_addr)
+                except TypeError:
+                    try:
+                        cb(base_addr, region_size)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
 
             offset = 0
             while offset < region_size and not self._stop_event.is_set():
@@ -349,7 +366,7 @@ class CheatEngineCore:
         self.results = matches
         return self.results
 
-    def next_scan(self, raw_value: str = "", mode: str = "exact"):
+    def next_scan(self, raw_value: str = "", mode: str = "exact", **_kwargs):
         if not self.handle or not self.results:
             self.results = []
             return self.results
@@ -393,7 +410,7 @@ class CheatEngineCore:
         self.results = filtered
         return self.results
 
-    def refresh_values(self):
+    def refresh_values(self, **_kwargs):
         if not self.handle or not self.results:
             return self.results
         for item in self.results:
