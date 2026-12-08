@@ -37,10 +37,13 @@ jobs:
           path: dist/Cheat-Baba.exe
 
       - name: Publish to GitHub Release
+        if: success()
+        continue-on-error: true
         uses: softprops/action-gh-release@v2
         with:
           files: dist/Cheat-Baba.exe
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', github.run_number) }}
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('v1.0.{0}', github.run_number) }}
           release_name: Cheat Baba ${{ github.ref_type == 'tag' && github.ref_name || format('Build #{0}', github.run_number) }}
+          make_latest: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
