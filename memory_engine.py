@@ -13,7 +13,6 @@ PROCESS_QUERY_INFORMATION = 0x0400
 MEM_COMMIT = 0x1000
 PAGE_NOACCESS = 0x01
 PAGE_GUARD = 0x100
-PAGE_READWRITE = 0x04
 PAGE_EXECUTE_READWRITE = 0x40
 
 SIZE_T = ctypes.c_size_t
@@ -86,6 +85,17 @@ TYPE_SIZES = {
 }
 
 
+class ScanEntry:
+    def __init__(self, address: int, val_type: str, value):
+        self.address = int(address)
+        self.val_type = str(val_type).lower().strip()
+        self.value = value
+
+    @property
+    def type(self) -> str:
+        return self.val_type
+
+
 def pack_value(val_type: str, raw_text: str) -> bytes:
     t = val_type.lower().strip()
     s = raw_text.strip()
@@ -135,27 +145,20 @@ def parse_range(raw_text: str, val_type: str):
 
 class CheatEngineCore:
     def __init__(self):
-        self.pid = None
-        self.handle = None
-        self.results = []
+        self.pid: int | None = None
+        self.proc_name: str | None = None
+        self.handle: HANDLE | None = None
+        self.entries: list[ScanEntry] = []
         self._stop_event = threading.Event()
         self.max_results = 5000
 
     @property
-    def is_attached(self) -> bool:
-        return bool(self.handle)
+    def results(self) -> list[ScanEntry]:
+        return self.entries
 
-    @property
-    def connected(self) -> bool:
-        return bool(self.handle)
-
-    def attach(self, pid: int, *_args, **_kwargs):
+    def attach(self, pid: int, proc_name: str | None = None, *_args, **_kwargs) -> tuple[bool, str]:
         self.detach()
-        try:
-            pid_int = int(pid)
-        except Exception as exc:
-            return False, f"Gecersiz PID ({pid}): {exc}"
-
+        pid_int = int(pid)
         ctypes.set_last_error(0)
         access = (
             PROCESS_VM_READ
@@ -168,15 +171,13 @@ class CheatEngineCore:
             err = ctypes.get_last_error()
             return (
                 False,
-                f"PID {pid_int} icin OpenProcess basarisiz (WinError {err}). Uygulamayi Yonetici olarak calistirin.",
+                f"PID {pid_int} icin OpenProcess basarisiz (WinError {err}). Yonetici olarak calistirin.",
             )
-
         self.pid = pid_int
+        self.proc_name = proc_name
         self.handle = h
-        return True, f"Baglanildi: PID {self.pid}"
-
-    def open_process(self, pid: int):
-        return self.attach(pid)
+        label = f"{proc_name} (PID: {pid_int})" if proc_name else f"PID {pid_int}"
+        return True, f"Baglanildi: {label}"
 
     def detach(self):
         if self.handle:
@@ -186,14 +187,23 @@ class CheatEngineCore:
                 pass
             self.handle = None
         self.pid = None
-
-    def disconnect(self):
-        self.detach()
+        self.proc_name = None
+        self.entries = []
 
     def stop(self):
         self._stop_event.set()
 
-    def read_bytes(self, address: int, size: int):
+    def _is_stopped(self, stop_cb=None) -> bool:
+        if self._stop_event.is_set():
+            return True
+        if stop_cb:
+            try:
+                return bool(stop_cb())
+            except Exception:
+                return False
+        return False
+
+    def read_bytes(self, address: int, size: int) -> bytes | None:
         if not self.handle or size <= 0:
             return None
         buf = ctypes.create_string_buffer(size)
@@ -205,12 +215,9 @@ class CheatEngineCore:
             return None
         return buf.raw[: read_len.value]
 
-    def write_bytes_safe(self, address: int, data: bytes):
-        if not self.handle:
-            return False, "Herhangi bir surece bagli degil."
-        if not data:
-            return False, "Yazilacak veri bos."
-
+    def write_bytes_safe(self, address: int, data: bytes) -> bool:
+        if not self.handle or not data:
+            return False
         size = len(data)
         old_protect = DWORD(0)
         protected = kernel32.VirtualProtectEx(
@@ -220,8 +227,6 @@ class CheatEngineCore:
             PAGE_EXECUTE_READWRITE,
             ctypes.byref(old_protect),
         )
-        protect_err = ctypes.get_last_error() if not protected else 0
-
         written = SIZE_T(0)
         ok = kernel32.WriteProcessMemory(
             self.handle,
@@ -230,8 +235,6 @@ class CheatEngineCore:
             size,
             ctypes.byref(written),
         )
-        write_err = ctypes.get_last_error() if not ok else 0
-
         if protected:
             restore_old = DWORD(0)
             kernel32.VirtualProtectEx(
@@ -241,32 +244,29 @@ class CheatEngineCore:
                 old_protect.value,
                 ctypes.byref(restore_old),
             )
+        return bool(ok and written.value == size)
 
-        if ok and written.value == size:
-            return True, f"0x{address:X} adresine {written.value} bayt yazildi."
-
-        reason = []
-        if not protected:
-            reason.append(f"VirtualProtectEx WinError {protect_err}")
-        if not ok or written.value != size:
-            reason.append(f"WriteProcessMemory WinError {write_err} ({written.value}/{size})")
-        return False, " / ".join(reason)
-
-    def write_value(self, address: int, val_type: str, raw_value: str):
+    def write_value(self, address: int, raw_value: str, val_type: str = "int32") -> bool:
         try:
             payload = pack_value(val_type, raw_value)
-        except Exception as exc:
-            return False, f"Gecersiz deger/tip: {exc}"
+        except Exception:
+            return False
         return self.write_bytes_safe(address, payload)
 
-    def write(self, address: int, val_type: str, raw_value: str):
-        return self.write_value(address, val_type, raw_value)
+    def write_all_values(self, raw_value: str) -> int:
+        if not self.handle or not self.entries:
+            return 0
+        success = 0
+        for entry in self.entries:
+            if self.write_value(entry.address, raw_value, entry.val_type):
+                success += 1
+        return success
 
-    def _iter_readable_regions(self):
+    def _iter_readable_regions(self, stop_cb=None):
         addr = 0
         mbi = MEMORY_BASIC_INFORMATION()
         max_addr = 0x7FFFFFFFFFFF
-        while addr < max_addr and not self._stop_event.is_set():
+        while addr < max_addr and not self._is_stopped(stop_cb):
             res = kernel32.VirtualQueryEx(
                 self.handle, LPCVOID(addr), ctypes.byref(mbi), ctypes.sizeof(mbi)
             )
@@ -288,16 +288,15 @@ class CheatEngineCore:
         self,
         raw_value: str,
         val_type: str = "int32",
-        step: int = 4,
-        on_progress=None,
+        step: int = 1,
         progress_cb=None,
+        stop_cb=None,
         **_kwargs,
-    ):
-        cb = progress_cb or on_progress
+    ) -> list[ScanEntry]:
         self._stop_event.clear()
-        self.results = []
+        self.entries = []
         if not self.handle:
-            return self.results
+            return self.entries
 
         t = val_type.lower().strip()
         step = max(1, int(step))
@@ -311,27 +310,27 @@ class CheatEngineCore:
             elem_size = TYPE_SIZES[t]
             scan_step = step
 
-        matches = []
+        matches: list[ScanEntry] = []
         chunk_size = 2 * 1024 * 1024
+        max_scan_addr = 0x7FFFFFFFFFFF
+        total_scanned = 0
 
-        for base_addr, region_size in self._iter_readable_regions():
-            if self._stop_event.is_set():
+        for base_addr, region_size in self._iter_readable_regions(stop_cb):
+            if self._is_stopped(stop_cb):
                 break
-            if cb:
-                try:
-                    cb(base_addr)
-                except TypeError:
-                    try:
-                        cb(base_addr, region_size)
-                    except Exception:
-                        pass
-                except Exception:
-                    pass
 
             offset = 0
-            while offset < region_size and not self._stop_event.is_set():
+            while offset < region_size and not self._is_stopped(stop_cb):
                 to_read = min(chunk_size, region_size - offset)
                 data = self.read_bytes(base_addr + offset, to_read)
+                total_scanned += to_read
+                if progress_cb:
+                    frac = min(1.0, (base_addr + offset) / max_scan_addr)
+                    try:
+                        progress_cb(frac, f"Taraniyor: 0x{base_addr + offset:X} ({len(matches)} bulundu)")
+                    except Exception:
+                        pass
+
                 if data and len(data) >= elem_size:
                     limit = len(data) - elem_size + 1
                     if rng is not None:
@@ -339,46 +338,70 @@ class CheatEngineCore:
                         for i in range(0, limit, scan_step):
                             val = unpack_value(t, data[i : i + elem_size])
                             if val is not None and low <= val <= high:
-                                matches.append({"address": base_addr + offset + i, "type": t, "value": val})
+                                matches.append(ScanEntry(base_addr + offset + i, t, val))
                                 if len(matches) >= self.max_results:
-                                    self.results = matches
-                                    return self.results
+                                    self.entries = matches
+                                    if progress_cb:
+                                        progress_cb(1.0, f"Tamamlandi: {len(self.entries)} adres")
+                                    return self.entries
                     else:
                         if t in ("ascii", "utf16"):
                             idx = data.find(target_bytes, 0)
                             while idx != -1:
                                 if idx % scan_step == 0:
-                                    matches.append({"address": base_addr + offset + idx, "type": t, "value": raw_value})
+                                    matches.append(ScanEntry(base_addr + offset + idx, t, raw_value))
                                     if len(matches) >= self.max_results:
-                                        self.results = matches
-                                        return self.results
+                                        self.entries = matches
+                                        if progress_cb:
+                                            progress_cb(1.0, f"Tamamlandi: {len(self.entries)} adres")
+                                        return self.entries
                                 idx = data.find(target_bytes, idx + 1)
                         else:
                             for i in range(0, limit, scan_step):
                                 if data[i : i + elem_size] == target_bytes:
                                     val = unpack_value(t, data[i : i + elem_size])
-                                    matches.append({"address": base_addr + offset + i, "type": t, "value": val})
+                                    matches.append(ScanEntry(base_addr + offset + i, t, val))
                                     if len(matches) >= self.max_results:
-                                        self.results = matches
-                                        return self.results
+                                        self.entries = matches
+                                        if progress_cb:
+                                            progress_cb(1.0, f"Tamamlandi: {len(self.entries)} adres")
+                                        return self.entries
                 offset += to_read
 
-        self.results = matches
-        return self.results
+        self.entries = matches
+        if progress_cb:
+            progress_cb(1.0, f"Tamamlandi: {len(self.entries)} adres")
+        return self.entries
 
-    def next_scan(self, raw_value: str = "", mode: str = "exact", **_kwargs):
-        if not self.handle or not self.results:
-            self.results = []
-            return self.results
+    def next_scan(
+        self,
+        raw_value: str = "",
+        mode: str = "exact",
+        progress_cb=None,
+        stop_cb=None,
+        **_kwargs,
+    ) -> list[ScanEntry]:
+        if not self.handle or not self.entries:
+            self.entries = []
+            return self.entries
 
         m = mode.lower().strip()
-        rng = parse_range(raw_value, self.results[0]["type"]) if (m == "exact" and raw_value) else None
-        filtered = []
+        rng = parse_range(raw_value, self.entries[0].val_type) if (m == "exact" and raw_value) else None
+        filtered: list[ScanEntry] = []
+        total = len(self.entries)
 
-        for item in self.results:
-            addr = item["address"]
-            t = item["type"]
-            prev_val = item["value"]
+        for idx, item in enumerate(self.entries):
+            if self._is_stopped(stop_cb):
+                break
+            if progress_cb and idx % 25 == 0:
+                try:
+                    progress_cb(idx / max(1, total), f"Filtreleniyor: {idx}/{total}")
+                except Exception:
+                    pass
+
+            addr = item.address
+            t = item.val_type
+            prev_val = item.value
 
             if t in ("ascii", "utf16"):
                 read_len = max(len(raw_value) * (2 if t == "utf16" else 1) + 16, 32)
@@ -394,34 +417,33 @@ class CheatEngineCore:
 
             if m == "changed":
                 if cur_val != prev_val:
-                    filtered.append({"address": addr, "type": t, "value": cur_val})
+                    filtered.append(ScanEntry(addr, t, cur_val))
             elif m == "unchanged":
                 if cur_val == prev_val:
-                    filtered.append({"address": addr, "type": t, "value": cur_val})
+                    filtered.append(ScanEntry(addr, t, cur_val))
             else:
                 if rng is not None:
                     low, high = rng
                     if isinstance(cur_val, (int, float)) and low <= cur_val <= high:
-                        filtered.append({"address": addr, "type": t, "value": cur_val})
+                        filtered.append(ScanEntry(addr, t, cur_val))
                 else:
                     if str(cur_val) == raw_value.strip():
-                        filtered.append({"address": addr, "type": t, "value": cur_val})
+                        filtered.append(ScanEntry(addr, t, cur_val))
 
-        self.results = filtered
-        return self.results
+        self.entries = filtered
+        if progress_cb:
+            progress_cb(1.0, f"Filtreleme bitti: {len(self.entries)} adres")
+        return self.entries
 
-    def refresh_values(self, **_kwargs):
-        if not self.handle or not self.results:
-            return self.results
-        for item in self.results:
-            t = item["type"]
+    def refresh_values(self):
+        if not self.handle or not self.entries:
+            return self.entries
+        for item in self.entries:
+            t = item.val_type
             read_len = 64 if t in ("ascii", "utf16") else TYPE_SIZES[t]
-            raw = self.read_bytes(item["address"], read_len)
+            raw = self.read_bytes(item.address, read_len)
             if raw:
                 val = unpack_value(t, raw)
                 if val is not None:
-                    item["value"] = val
-        return self.results
-
-
-MemoryEngine = CheatEngineCore
+                    item.value = val
+        return self.entries
