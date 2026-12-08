@@ -133,7 +133,7 @@ def parse_range(raw_text: str, val_type: str):
     return None
 
 
-class MemoryEngine:
+class CheatEngineCore:
     def __init__(self):
         self.pid = None
         self.handle = None
@@ -375,3 +375,6 @@ class MemoryEngine:
                 if val is not None:
                     item["value"] = val
         return self.results
+
+
+MemoryEngine = CheatEngineCore
