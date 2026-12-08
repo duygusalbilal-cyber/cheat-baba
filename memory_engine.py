@@ -1,6 +1,7 @@
 ﻿import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
+import struct
 from typing import Callable, Optional
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -15,7 +16,6 @@ PAGE_NOACCESS = 0x01
 PAGE_GUARD = 0x100
 
 SIZE_T = ctypes.c_size_t
-ULONG_PTR = ctypes.c_size_t
 
 
 class MEMORY_BASIC_INFORMATION(ctypes.Structure):
@@ -66,7 +66,8 @@ kernel32.CloseHandle.restype = wintypes.BOOL
 @dataclass
 class ScanEntry:
     address: int
-    value: int
+    value: object
+    val_type: str = "int32"
 
 
 class CheatEngineCore:
@@ -132,15 +133,38 @@ class CheatEngineCore:
         )
         return bool(ok and written.value == len(data))
 
-    def first_scan_int32(
+    @staticmethod
+    def _pack_value(val_type: str, raw_str: str) -> bytes:
+        t = val_type.lower()
+        if t == "int64":
+            return int(raw_str).to_bytes(8, "little", signed=True)
+        if t == "float":
+            return struct.pack("<f", float(raw_str.replace(",", ".")))
+        return int(raw_str).to_bytes(4, "little", signed=True)
+
+    @staticmethod
+    def _unpack_value(val_type: str, chunk: bytes):
+        t = val_type.lower()
+        if t == "int64":
+            return int.from_bytes(chunk[:8], "little", signed=True)
+        if t == "float":
+            return struct.unpack("<f", chunk[:4])[0]
+        return int.from_bytes(chunk[:4], "little", signed=True)
+
+    def first_scan(
         self,
-        target_value: int,
+        raw_value: str,
+        val_type: str = "int32",
+        step: int = 1,
         progress_cb: Optional[Callable[[float, str], None]] = None,
         stop_cb: Optional[Callable[[], bool]] = None,
     ) -> list[ScanEntry]:
         if not self.handle:
             raise RuntimeError("Once bir surece baglanin.")
 
+        target_bytes = self._pack_value(val_type, raw_value)
+        width = len(target_bytes)
+        stride = max(1, int(step))
         found: list[ScanEntry] = []
         addr = 0
         mbi = MEMORY_BASIC_INFORMATION()
@@ -169,19 +193,17 @@ class CheatEngineCore:
                 mbi.State == MEM_COMMIT
                 and (mbi.Protect & PAGE_NOACCESS) == 0
                 and (mbi.Protect & PAGE_GUARD) == 0
-                and region_size < 64 * 1024 * 1024
+                and region_size < 256 * 1024 * 1024
             )
 
             if readable:
                 raw = self._read_bytes(base, region_size)
-                if raw and len(raw) >= 4:
-                    limit = len(raw) - 4
-                    i = 0
-                    while i <= limit:
-                        val = int.from_bytes(raw[i : i + 4], "little", signed=True)
-                        if val == target_value:
-                            found.append(ScanEntry(address=base + i, value=val))
-                        i += 4
+                if raw and len(raw) >= width:
+                    limit = len(raw) - width
+                    for i in range(0, limit + 1, stride):
+                        if raw[i : i + width] == target_bytes:
+                            val = self._unpack_value(val_type, raw[i : i + width])
+                            found.append(ScanEntry(address=base + i, value=val, val_type=val_type))
 
             if progress_cb:
                 pct = min(0.98, base / max_addr)
@@ -197,6 +219,14 @@ class CheatEngineCore:
             progress_cb(1.0, f"First Scan tamamlandi: {len(self.entries)} adres")
         return self.entries
 
+    def first_scan_int32(
+        self,
+        target_value: int,
+        progress_cb: Optional[Callable[[float, str], None]] = None,
+        stop_cb: Optional[Callable[[], bool]] = None,
+    ) -> list[ScanEntry]:
+        return self.first_scan(str(target_value), "int32", step=4, progress_cb=progress_cb, stop_cb=stop_cb)
+
     def next_scan_int32(
         self,
         new_value: int,
@@ -209,11 +239,13 @@ class CheatEngineCore:
         total = max(1, len(self.entries))
 
         for idx, item in enumerate(self.entries, start=1):
-            raw = self._read_bytes(item.address, 4)
-            if raw and len(raw) == 4:
-                cur = int.from_bytes(raw, "little", signed=True)
-                if cur == new_value:
-                    filtered.append(ScanEntry(address=item.address, value=cur))
+            width = 8 if item.val_type == "int64" else 4
+            raw = self._read_bytes(item.address, width)
+            if raw and len(raw) == width:
+                cur = self._unpack_value(item.val_type, raw)
+                match = (abs(cur - float(new_value)) < 0.01) if item.val_type == "float" else (cur == int(new_value))
+                if match:
+                    filtered.append(ScanEntry(address=item.address, value=cur, val_type=item.val_type))
             if progress_cb and idx % 250 == 0:
                 progress_cb(idx / total, f"Filtreleniyor: {idx}/{total}")
 
@@ -226,19 +258,24 @@ class CheatEngineCore:
         if not self.handle:
             return []
         for item in self.entries:
-            raw = self._read_bytes(item.address, 4)
-            if raw and len(raw) == 4:
-                item.value = int.from_bytes(raw, "little", signed=True)
+            width = 8 if item.val_type == "int64" else 4
+            raw = self._read_bytes(item.address, width)
+            if raw and len(raw) == width:
+                item.value = self._unpack_value(item.val_type, raw)
         return self.entries
 
-    def write_int32(self, address: int, value: int) -> bool:
-        data = int(value).to_bytes(4, "little", signed=True)
+    def write_value(self, address: int, raw_value: str, val_type: str = "int32") -> bool:
+        data = self._pack_value(val_type, raw_value)
         return self._write_bytes(address, data)
+
+    def write_int32(self, address: int, value: int) -> bool:
+        return self.write_value(address, str(value), "int32")
 
     def write_all_int32(self, value: int) -> int:
         ok_count = 0
         for item in self.entries:
-            if self.write_int32(item.address, value):
-                item.value = value
+            v_str = str(float(value)) if item.val_type == "float" else str(int(value))
+            if self.write_value(item.address, v_str, item.val_type):
+                item.value = float(value) if item.val_type == "float" else int(value)
                 ok_count += 1
         return ok_count
