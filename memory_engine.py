@@ -134,12 +134,21 @@ class CheatEngineCore:
         return bool(ok and written.value == len(data))
 
     @staticmethod
+    def _width_for_type(val_type: str) -> int:
+        t = val_type.lower()
+        if t in ("int64", "double"):
+            return 8
+        return 4
+
+    @staticmethod
     def _pack_value(val_type: str, raw_str: str) -> bytes:
         t = val_type.lower()
         if t == "int64":
             return int(raw_str).to_bytes(8, "little", signed=True)
         if t == "float":
             return struct.pack("<f", float(raw_str.replace(",", ".")))
+        if t == "double":
+            return struct.pack("<d", float(raw_str.replace(",", ".")))
         return int(raw_str).to_bytes(4, "little", signed=True)
 
     @staticmethod
@@ -149,7 +158,20 @@ class CheatEngineCore:
             return int.from_bytes(chunk[:8], "little", signed=True)
         if t == "float":
             return round(struct.unpack("<f", chunk[:4])[0], 4)
+        if t == "double":
+            return round(struct.unpack("<d", chunk[:8])[0], 4)
         return int.from_bytes(chunk[:4], "little", signed=True)
+
+    @staticmethod
+    def _parse_range(raw_value: str, val_type: str) -> Optional[tuple[float, float]]:
+        if ".." not in raw_value:
+            return None
+        left, right = raw_value.split("..", 1)
+        lo = float(left.strip().replace(",", "."))
+        hi = float(right.strip().replace(",", "."))
+        if lo > hi:
+            lo, hi = hi, lo
+        return lo, hi
 
     def first_scan(
         self,
@@ -163,9 +185,11 @@ class CheatEngineCore:
             raise RuntimeError("Once bir surece baglanin.")
 
         norm_type = val_type.lower()
-        target_bytes = self._pack_value(norm_type, raw_value)
-        width = len(target_bytes)
+        width = self._width_for_type(norm_type)
         stride = max(1, int(step))
+        rng = self._parse_range(raw_value, norm_type)
+        target_bytes = None if rng else self._pack_value(norm_type, raw_value)
+
         found: list[ScanEntry] = []
         addr = 0
         mbi = MEMORY_BASIC_INFORMATION()
@@ -202,8 +226,13 @@ class CheatEngineCore:
                 if raw and len(raw) >= width:
                     limit = len(raw) - width
                     for i in range(0, limit + 1, stride):
-                        if raw[i : i + width] == target_bytes:
-                            val = self._unpack_value(norm_type, raw[i : i + width])
+                        chunk = raw[i : i + width]
+                        if rng is not None:
+                            val = self._unpack_value(norm_type, chunk)
+                            if rng[0] <= float(val) <= rng[1]:
+                                found.append(ScanEntry(address=base + i, value=val, val_type=norm_type))
+                        elif chunk == target_bytes:
+                            val = self._unpack_value(norm_type, chunk)
                             found.append(ScanEntry(address=base + i, value=val, val_type=norm_type))
 
             if progress_cb:
@@ -232,11 +261,11 @@ class CheatEngineCore:
         total = max(1, len(self.entries))
 
         for idx, item in enumerate(self.entries, start=1):
-            width = 8 if item.val_type == "int64" else 4
+            width = self._width_for_type(item.val_type)
             raw = self._read_bytes(item.address, width)
             if raw and len(raw) == width:
                 cur = self._unpack_value(item.val_type, raw)
-                if item.val_type == "float":
+                if item.val_type in ("float", "double"):
                     match = abs(float(cur) - float(raw_value.replace(",", "."))) < 0.05
                 else:
                     match = int(cur) == int(raw_value)
@@ -254,7 +283,7 @@ class CheatEngineCore:
         if not self.handle:
             return []
         for item in self.entries:
-            width = 8 if item.val_type == "int64" else 4
+            width = self._width_for_type(item.val_type)
             raw = self._read_bytes(item.address, width)
             if raw and len(raw) == width:
                 item.value = self._unpack_value(item.val_type, raw)
@@ -270,7 +299,7 @@ class CheatEngineCore:
             if self.write_value(item.address, raw_value, item.val_type):
                 parsed = (
                     round(float(raw_value.replace(",", ".")), 4)
-                    if item.val_type == "float"
+                    if item.val_type in ("float", "double")
                     else int(raw_value)
                 )
                 item.value = parsed

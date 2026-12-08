@@ -67,7 +67,7 @@ class CheatBabaApp(ctk.CTk):
         self.val_entry = ctk.CTkEntry(scan_bar, width=130, placeholder_text="orn: 4459297")
         self.val_entry.pack(side="left", padx=4)
         ctk.CTkLabel(scan_bar, text="Tip:").pack(side="left", padx=(8, 4))
-        self.type_combo = ctk.CTkComboBox(scan_bar, width=95, values=["int32", "int64", "float"])
+        self.type_combo = ctk.CTkComboBox(scan_bar, width=95, values=["int32", "int64", "float", "double"])
         self.type_combo.set("int32")
         self.type_combo.pack(side="left", padx=4)
         ctk.CTkLabel(scan_bar, text="Adim:").pack(side="left", padx=(8, 4))
@@ -169,7 +169,7 @@ class CheatBabaApp(ctk.CTk):
         val_type = self.type_combo.get().strip().lower()
         step = int(self.step_combo.get().strip() or "1")
         try:
-            self._validate_input(raw_val, val_type)
+            True if ".." in raw_val else self._validate_input(raw_val, val_type)
         except ValueError:
             messagebox.showwarning("Uyari", f"Gecerli bir {val_type} degeri girin.")
             return
