@@ -148,7 +148,7 @@ class CheatEngineCore:
         if t == "int64":
             return int.from_bytes(chunk[:8], "little", signed=True)
         if t == "float":
-            return struct.unpack("<f", chunk[:4])[0]
+            return round(struct.unpack("<f", chunk[:4])[0], 4)
         return int.from_bytes(chunk[:4], "little", signed=True)
 
     def first_scan(
@@ -162,7 +162,8 @@ class CheatEngineCore:
         if not self.handle:
             raise RuntimeError("Once bir surece baglanin.")
 
-        target_bytes = self._pack_value(val_type, raw_value)
+        norm_type = val_type.lower()
+        target_bytes = self._pack_value(norm_type, raw_value)
         width = len(target_bytes)
         stride = max(1, int(step))
         found: list[ScanEntry] = []
@@ -202,8 +203,8 @@ class CheatEngineCore:
                     limit = len(raw) - width
                     for i in range(0, limit + 1, stride):
                         if raw[i : i + width] == target_bytes:
-                            val = self._unpack_value(val_type, raw[i : i + width])
-                            found.append(ScanEntry(address=base + i, value=val, val_type=val_type))
+                            val = self._unpack_value(norm_type, raw[i : i + width])
+                            found.append(ScanEntry(address=base + i, value=val, val_type=norm_type))
 
             if progress_cb:
                 pct = min(0.98, base / max_addr)
@@ -219,17 +220,9 @@ class CheatEngineCore:
             progress_cb(1.0, f"First Scan tamamlandi: {len(self.entries)} adres")
         return self.entries
 
-    def first_scan_int32(
+    def next_scan(
         self,
-        target_value: int,
-        progress_cb: Optional[Callable[[float, str], None]] = None,
-        stop_cb: Optional[Callable[[], bool]] = None,
-    ) -> list[ScanEntry]:
-        return self.first_scan(str(target_value), "int32", step=4, progress_cb=progress_cb, stop_cb=stop_cb)
-
-    def next_scan_int32(
-        self,
-        new_value: int,
+        raw_value: str,
         progress_cb: Optional[Callable[[float, str], None]] = None,
     ) -> list[ScanEntry]:
         if not self.handle:
@@ -243,7 +236,10 @@ class CheatEngineCore:
             raw = self._read_bytes(item.address, width)
             if raw and len(raw) == width:
                 cur = self._unpack_value(item.val_type, raw)
-                match = (abs(cur - float(new_value)) < 0.01) if item.val_type == "float" else (cur == int(new_value))
+                if item.val_type == "float":
+                    match = abs(float(cur) - float(raw_value.replace(",", "."))) < 0.05
+                else:
+                    match = int(cur) == int(raw_value)
                 if match:
                     filtered.append(ScanEntry(address=item.address, value=cur, val_type=item.val_type))
             if progress_cb and idx % 250 == 0:
@@ -268,14 +264,15 @@ class CheatEngineCore:
         data = self._pack_value(val_type, raw_value)
         return self._write_bytes(address, data)
 
-    def write_int32(self, address: int, value: int) -> bool:
-        return self.write_value(address, str(value), "int32")
-
-    def write_all_int32(self, value: int) -> int:
+    def write_all_values(self, raw_value: str) -> int:
         ok_count = 0
         for item in self.entries:
-            v_str = str(float(value)) if item.val_type == "float" else str(int(value))
-            if self.write_value(item.address, v_str, item.val_type):
-                item.value = float(value) if item.val_type == "float" else int(value)
+            if self.write_value(item.address, raw_value, item.val_type):
+                parsed = (
+                    round(float(raw_value.replace(",", ".")), 4)
+                    if item.val_type == "float"
+                    else int(raw_value)
+                )
+                item.value = parsed
                 ok_count += 1
         return ok_count
