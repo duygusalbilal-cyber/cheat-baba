@@ -13,6 +13,7 @@ PROCESS_QUERY_INFORMATION = 0x0400
 MEM_COMMIT = 0x1000
 PAGE_NOACCESS = 0x01
 PAGE_GUARD = 0x100
+PAGE_READWRITE = 0x04
 PAGE_EXECUTE_READWRITE = 0x40
 
 SIZE_T = ctypes.c_size_t
@@ -149,6 +150,7 @@ class CheatEngineCore:
         self.proc_name: str | None = None
         self.handle: HANDLE | None = None
         self.entries: list[ScanEntry] = []
+        self.last_error_msg: str = ""
         self._stop_event = threading.Event()
         self.max_results = 5000
 
@@ -169,13 +171,13 @@ class CheatEngineCore:
         h = kernel32.OpenProcess(access, False, pid_int)
         if not h:
             err = ctypes.get_last_error()
-            return (
-                False,
-                f"PID {pid_int} icin OpenProcess basarisiz (WinError {err}). Yonetici olarak calistirin.",
-            )
+            msg = f"PID {pid_int} icin OpenProcess basarisiz (WinError {err}). Yonetici olarak calistirin."
+            self.last_error_msg = msg
+            return False, msg
         self.pid = pid_int
         self.proc_name = proc_name
         self.handle = h
+        self.last_error_msg = ""
         label = f"{proc_name} (PID: {pid_int})" if proc_name else f"PID {pid_int}"
         return True, f"Baglanildi: {label}"
 
@@ -216,10 +218,16 @@ class CheatEngineCore:
         return buf.raw[: read_len.value]
 
     def write_bytes_safe(self, address: int, data: bytes) -> bool:
-        if not self.handle or not data:
+        if not self.handle:
+            self.last_error_msg = "Herhangi bir surece bagli degil."
             return False
+        if not data:
+            self.last_error_msg = "Yazilacak veri bos."
+            return False
+
         size = len(data)
         old_protect = DWORD(0)
+        ctypes.set_last_error(0)
         protected = kernel32.VirtualProtectEx(
             self.handle,
             LPVOID(address),
@@ -227,7 +235,24 @@ class CheatEngineCore:
             PAGE_EXECUTE_READWRITE,
             ctypes.byref(old_protect),
         )
+        protect_err = ctypes.get_last_error() if not protected else 0
+
+        if not protected:
+            ctypes.set_last_error(0)
+            protected = kernel32.VirtualProtectEx(
+                self.handle,
+                LPVOID(address),
+                size,
+                PAGE_READWRITE,
+                ctypes.byref(old_protect),
+            )
+            if protected:
+                protect_err = 0
+            else:
+                protect_err = ctypes.get_last_error()
+
         written = SIZE_T(0)
+        ctypes.set_last_error(0)
         ok = kernel32.WriteProcessMemory(
             self.handle,
             LPVOID(address),
@@ -235,6 +260,8 @@ class CheatEngineCore:
             size,
             ctypes.byref(written),
         )
+        write_err = ctypes.get_last_error() if not ok else 0
+
         if protected:
             restore_old = DWORD(0)
             kernel32.VirtualProtectEx(
@@ -244,12 +271,24 @@ class CheatEngineCore:
                 old_protect.value,
                 ctypes.byref(restore_old),
             )
-        return bool(ok and written.value == size)
+
+        if ok and written.value == size:
+            self.last_error_msg = ""
+            return True
+
+        parts = []
+        if not protected:
+            parts.append(f"VirtualProtectEx WinError {protect_err}")
+        if not ok or written.value != size:
+            parts.append(f"WriteProcessMemory WinError {write_err} ({written.value}/{size})")
+        self.last_error_msg = " / ".join(parts) or "Bilinmeyen yazma hatasi."
+        return False
 
     def write_value(self, address: int, raw_value: str, val_type: str = "int32") -> bool:
         try:
             payload = pack_value(val_type, raw_value)
-        except Exception:
+        except Exception as exc:
+            self.last_error_msg = f"Paketleme hatasi: {exc}"
             return False
         return self.write_bytes_safe(address, payload)
 
@@ -313,7 +352,6 @@ class CheatEngineCore:
         matches: list[ScanEntry] = []
         chunk_size = 2 * 1024 * 1024
         max_scan_addr = 0x7FFFFFFFFFFF
-        total_scanned = 0
 
         for base_addr, region_size in self._iter_readable_regions(stop_cb):
             if self._is_stopped(stop_cb):
@@ -323,7 +361,6 @@ class CheatEngineCore:
             while offset < region_size and not self._is_stopped(stop_cb):
                 to_read = min(chunk_size, region_size - offset)
                 data = self.read_bytes(base_addr + offset, to_read)
-                total_scanned += to_read
                 if progress_cb:
                     frac = min(1.0, (base_addr + offset) / max_scan_addr)
                     try:
